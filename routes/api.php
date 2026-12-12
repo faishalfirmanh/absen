@@ -7,12 +7,14 @@ use App\Http\Controllers\ReportController;
 use App\Http\Controllers\Api\WaBootController;
 use App\Http\Controllers\WaScrapController;
 use App\Http\Middleware\AiMonitoringApiKey;
+use App\Http\Middleware\keyPublic;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Route;
 use App\Http\Controllers\AuthController;
 use App\Http\Controllers\AttendanceController;
 use App\Http\Controllers\LiburController;
 use App\Http\Controllers\Api\SyncGeneralPaketUmrohController;
+
 /*
 |--------------------------------------------------------------------------
 | API Routes
@@ -127,8 +129,13 @@ Route::get('work_location', [AttendanceController::class, 'getLocation'])->name(
 
 
 Route::post('saveAbsenAdmin', [AttendanceController::class, 'saveAttendance'])->name('save_absen_admin');
+Route::prefix('public-access')->middleware(keyPublic::class)->group(function () {
+    Route::post('check_already_absen', [AttendanceController::class, 'checkAbasen'])->name('check_status_absen');
+});
 
-Route::post('get_detail_attendance', [AttendanceController::class, 'getDetailTimeAttendance'])->name('filter_detail_attendance');
+
+Route::post('get_detail_attendance', [AttendanceController::class, 'getDetailTimeAttendance'])->name('filter_detail_attendance');//detail rincian absen filter bulan used
+
 
 Route::middleware(['auth:sanctum', 'absen_mid'])->group(function () {
 

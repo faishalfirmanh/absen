@@ -4,14 +4,18 @@ namespace App\Http\Controllers;
 
 use App\Http\Repository\AttendanceRepository;
 use App\Http\Repository\IzinRepository;
+use App\Http\Repository\ShifRepo;
 
+use App\Http\Repository\UserRepository;
 use App\Http\Repository\WorkLocationRepo;
+use App\Http\Repository\TerlambatRepo;
 use App\Models\Overtime;
 use App\Models\PengajuanIzin;
 use App\Traits\ApiResponse;
 
 use Carbon\Carbon;
 use Carbon\CarbonPeriod;
+use Illuminate\Support\Facades\Cache;
 
 use Illuminate\Http\Request;
 use App\Models\Attendance;
@@ -26,21 +30,29 @@ use Illuminate\Support\Str;
 use App\Models\User;
 
 use Illuminate\Support\Facades\DB;
+
 class AttendanceController extends Controller
 {
     use ApiResponse;
 
 
-    protected $repo, $repo_izin, $repo_location;
+    protected $repo, $repo_izin, $repo_location, $repo_shif, $repo_user, $terlambat_repo;
 
     public function __construct(
         AttendanceRepository $repo,
         IzinRepository $repo_izin,
-        WorkLocationRepo $repo_location
+        WorkLocationRepo $repo_location,
+        ShifRepo $repo_shif,
+        UserRepository $repo_user,
+        TerlambatRepo $terlambat_repo
     ) {
         $this->repo = $repo;
         $this->repo_izin = $repo_izin;
         $this->repo_location = $repo_location;
+        $this->repo_shif = $repo_shif;
+        $this->repo_user = $repo_user;
+        $this->terlambat_repo = $terlambat_repo;
+
     }
 
     public function sendPesan()
@@ -79,7 +91,105 @@ class AttendanceController extends Controller
         return sprintf('%d:%02d', $jam, $menit);
     }
 
+    public function checkAbasen(Request $request)
+    {
+        $validator = Validator::make($request->all(), [
+            'employee_id' => 'required|integer',
+            'date_now' => 'required|date',
+        ]);
 
+        if ($validator->fails()) {
+            return $this->autoResponse($validator->errors()); // 422
+        }
+
+        $employeeId = (int) $request->employee_id;
+        $now = Carbon::now('Asia/Jakarta');
+        $tanggal = Carbon::parse($request->date_now)->toDateString();
+
+        // 1. Shif user: cache 5 menit, hanya kolom shif_id (tanpa load model User)
+        $shifId = Cache::remember("user_shif:{$employeeId}", 300, function () use ($employeeId) {
+            return $this->repo_user->whereData(['id' => $employeeId])->value('shif_id');
+        });
+
+        // Master shif: cache 1 jam
+        $shif = $shifId ? ($this->getMasterShif()[$shifId] ?? null) : null;
+        if (!$shif) {
+            return $this->error('User tidak ditemukan atau belum punya shif', 404);
+        }
+
+        // 2. Batas waktu = jam shif + 10 menit
+        $batas = [
+            'check_in' => Carbon::parse($tanggal . ' ' . $shif['start_time'], 'Asia/Jakarta')->addMinutes(10),
+            'check_out' => Carbon::parse($tanggal . ' ' . $shif['end_time'], 'Asia/Jakarta')->addMinutes(10),
+        ];
+
+        // 3. Tentukan tipe mana yang benar-benar perlu query DB
+        $waktuAbsen = ['check_in' => null, 'check_out' => null];
+        $perluDb = [];
+
+        foreach ($batas as $type => $deadline) {
+            $cached = Cache::get("absen:{$employeeId}:{$tanggal}:{$type}");
+
+            if ($cached) {
+                $waktuAbsen[$type] = $cached;   // sudah absen, tanpa query
+            } elseif ($now->gt($deadline)) {
+                $perluDb[] = $type;             // sudah lewat batas -> wajib cek DB
+            }
+            // belum lewat batas & belum ada cache -> "menunggu", tanpa query
+        }
+
+        // 4. Maksimal 1 query untuk semua tipe yang perlu dicek
+        if ($perluDb) {
+            $rows = $this->repo
+                ->whereData(['employee_id' => $employeeId, 'attendance_date' => $tanggal])
+                ->whereIn('attendance_type', $perluDb)
+                ->get(['attendance_type', 'attendance_time']);
+
+            foreach ($rows as $row) {
+                $waktu = (string) $row->attendance_time;
+                $waktuAbsen[$row->attendance_type] = $waktu;
+                // Hanya hasil "sudah absen" yang di-cache (sifatnya final untuk hari itu)
+                Cache::put("absen:{$employeeId}:{$tanggal}:{$row->attendance_type}", $waktu, 86400);
+            }
+        }
+
+        // 5. Susun response
+        $result = [];
+        $alasan = [];
+
+        foreach ($batas as $type => $deadline) {
+            if ($waktuAbsen[$type]) {
+                $status = 'sudah';
+            } elseif ($now->gt($deadline)) {
+                $status = 'belum';
+                $alasan[] = $type;
+            } else {
+                $status = 'menunggu';
+            }
+
+            $result[$type] = [
+                'status' => $status,
+                'batas_waktu' => $deadline->format('Y-m-d H:i:s'),
+                'waktu_absen' => $waktuAbsen[$type],
+            ];
+        }
+
+        return $this->autoResponse([
+            'employee_id' => $employeeId,
+            'tanggal' => $tanggal,
+            'perlu_getar' => !empty($alasan),   // Android cukup cek field ini
+            'alasan' => $alasan,           // ['check_in'] / ['check_out'] / keduanya
+            'check_in' => $result['check_in'],
+            'check_out' => $result['check_out'],
+        ], 'Pengecekan absensi berhasil');
+    }
+
+    private function getMasterShif(): array
+    {
+        return Cache::remember('shif_kerjas:all', 3600, function () {
+            return $this->repo_shif->getAllDataNoLimit()->keyBy('id')->toArray();
+        });
+    }
     public function getLocation(Request $request)
     {
         $validator = Validator::make($request->all(), [
@@ -119,7 +229,7 @@ class AttendanceController extends Controller
     {
         $ips = $request->ips();
         $today = Carbon::today()->format('Y-m-d');
-        
+
         // =================================================================
         // 1. Validasi Request
         // =================================================================
@@ -127,8 +237,8 @@ class AttendanceController extends Controller
             ->where('attendance_date', $today)
             ->count();
 
- Log::info($request->employee_id . ' absen date ' . $today . " type " . $request->attendance_type . " count " . $attendanceCount);
- 
+        Log::info($request->employee_id . ' absen date ' . $today . " type " . $request->attendance_type . " count " . $attendanceCount);
+
         $validator = Validator::make($request->all(), [
             'attendance_type' => [
                 'required',
@@ -240,7 +350,7 @@ class AttendanceController extends Controller
 
 
             if (env('CONFIG_LIMIT_ABSEN')) {//JIKA BERNILAI FALSE TIDAK DI JALANKAN
-                if ($request->attendance_type == 'check_out' && $sel_jam_v1 >= 8) {
+                if ($request->attendance_type == 'check_out' && $sel_jam_v1 >= 9) {
                     $final_overtima = self::hitungOvertimeTitikMenit($selisihJam);
                     Overtime::create([
                         'attendance_id' => $attendance->attendance_id,

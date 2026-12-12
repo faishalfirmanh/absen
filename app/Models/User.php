@@ -26,7 +26,8 @@ class User extends Authenticatable
         'password_machine',
         'is_login_device',
         'location',
-        'is_active'
+        'is_active',
+        'shif_id'
     ];
 
     public $timestamps = false;
@@ -65,6 +66,11 @@ class User extends Authenticatable
     public function waPlanActivity()
     {
         return $this->hasMany(WaActivity::class, 'user_id', 'id');
+    }
+
+    public function shif()
+    {
+        return $this->hasOne(ShifKerja::class, 'shif_id', 'id');
     }
 
 
