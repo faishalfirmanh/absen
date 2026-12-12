@@ -311,14 +311,40 @@ class AttendanceController extends Controller
                 $selisihMenit = $checkinTime->diffInMinutes($time_now);
                 $sel_jam_v1 = round($selisihMenit / 60, 2);
 
-                if ($sel_jam_v1 <= 8) {
-                    return response()->json([
-                        'success' => false,
-                        'message' => 'Gagal: checkout pulang, kurang dari 8 jam',
-                        'waktu' => $selisihJam,
-                    ], 400);
-                }
+                // if ($sel_jam_v1 <= 8) {
+                //     return response()->json([
+                //         'success' => false,
+                //         'message' => 'Gagal: checkout pulang, kurang dari 8 jam',
+                //         'waktu' => $selisihJam,
+                //     ], 400);
+                // }
                 $selisihJam = self::formatJamMenit($selisihMenit);
+            }
+        }
+
+        // =================================================================
+        // 2b. Hitung keterlambatan (hanya check_in) berdasarkan shif_kerjas
+        // =================================================================
+        $terlambat_jam = null;
+
+        if ($request->attendance_type === 'check_in') {
+            $user = $this->repo_user->find($request->employee_id);
+            $shif = ($user && !empty($user->shif_id))
+                ? $this->repo_shif->find($user->shif_id)
+                : null;
+
+            if ($shif && !empty($shif->start_time)) {
+                // start_time bertipe TIME (mis. 07:30:00) -> gabungkan dengan tanggal hari ini (WIB)
+                $startShif = Carbon::createFromFormat(
+                    'Y-m-d H:i:s',
+                    $today . ' ' . $shif->start_time,
+                    'Asia/Jakarta'
+                );
+
+                if ($time_now->gt($startShif)) {
+                    $menitTerlambat = $startShif->diffInMinutes($time_now);
+                    $terlambat_jam = round($menitTerlambat / 60, 2); // desimal, mis. 0.5 = 30 menit
+                }
             }
         }
 
@@ -348,9 +374,18 @@ class AttendanceController extends Controller
                 'ip_address' => $ips[0] ?? null,
             ]);
 
+            // Simpan data terlambat (hanya jika approved & memang terlambat)
+            if ($terlambat_jam !== null && $terlambat_jam > 0) {
+                $this->terlambat_repo->CreateOrUpdate([
+                    'employee_id' => $request->employee_id,
+                    'date' => $today,
+                    'terlambat_jam' => $terlambat_jam,
+                    'id_absen' => $attendance->attendance_id,
+                ]);
+            }
 
             if (env('CONFIG_LIMIT_ABSEN')) {//JIKA BERNILAI FALSE TIDAK DI JALANKAN
-                if ($request->attendance_type == 'check_out' && $sel_jam_v1 >= 9) {
+                if ($request->attendance_type == 'check_out' && $sel_jam_v1 > 9) {
                     $final_overtima = self::hitungOvertimeTitikMenit($selisihJam);
                     Overtime::create([
                         'attendance_id' => $attendance->attendance_id,
@@ -368,6 +403,7 @@ class AttendanceController extends Controller
                     : 'Absensi DITOLAK ❌ (di luar area kantor)',
                 'data' => $attendance,
                 'distance_meters' => round($distance, 2),
+                'terlambat_jam' => $terlambat_jam,
             ], 201);
 
         } catch (\Exception $e) {
@@ -592,6 +628,21 @@ class AttendanceController extends Controller
             ->orderBy('attendance_time')
             ->get();
 
+        // Data terlambat: 1 query untuk seluruh rentang tanggal,
+        // di-key "employee_id|Y-m-d" supaya lookup di loop cepat
+        $terlambatMap = $this->terlambat_repo->model
+            ->whereBetween('date', [
+                $dateStart->toDateString(),
+                $dateEnd->toDateString(),
+            ])
+            ->get()
+            ->groupBy(function ($item) {
+                return $item->employee_id . '|' . Carbon::parse($item->date)->format('Y-m-d');
+            })
+            ->map(function ($items) {
+                return $items->sum('terlambat_jam'); // jaga-jaga kalau ada >1 baris per hari
+            });
+
         $grouped = $attendances->groupBy('employee_id')->map(function ($employeeAttendances) {
             return $employeeAttendances->groupBy(
                 fn($item) => Carbon::parse($item->attendance_date)->format('Y-m-d')
@@ -636,10 +687,15 @@ class AttendanceController extends Controller
                 $overtimeHour = optional(optional($checkOutRecord)->overtime)->overtime_hour;
                 $tot_lembur = self::formatLembur($overtimeHour);
 
+                // Terlambat per tanggal (null kalau tidak terlambat)
+                $terlambatJam = $terlambatMap->get($employeeId . '|' . $date);
+                $tot_terlambat = self::formatLembur($terlambatJam);
+
                 $row[$date] = [
                     'check_in' => $checkInRecord ? Carbon::parse($checkInRecord->attendance_time)->format('Y-m-d H:i:s') : $ket_izin,
                     'check_out' => $checkOutRecord ? Carbon::parse($checkOutRecord->attendance_time)->format('Y-m-d H:i:s') : '-',
                     'tot_lembur' => $tot_lembur,
+                    'tot_terlambat' => $tot_terlambat,
                 ];
             }
 
