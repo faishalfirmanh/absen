@@ -131,6 +131,8 @@ Route::get('work_location', [AttendanceController::class, 'getLocation'])->name(
 Route::post('saveAbsenAdmin', [AttendanceController::class, 'saveAttendance'])->name('save_absen_admin');
 Route::prefix('public-access')->middleware(keyPublic::class)->group(function () {
     Route::post('check_already_absen', [AttendanceController::class, 'checkAbasen'])->name('check_status_absen');
+    Route::get('get_working_location', [AttendanceController::class, 'getWorking']);
+    Route::get('get_working_location_byId/{id}', [AttendanceController::class, 'getByIdWorking']);
 });
 
 

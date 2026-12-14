@@ -29,6 +29,8 @@ use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use App\Models\User;
 
+use Illuminate\Validation\Rule;
+
 use Illuminate\Support\Facades\DB;
 
 class AttendanceController extends Controller
@@ -223,6 +225,18 @@ class AttendanceController extends Controller
         $menitOvertime = $selisihMenit % 60;
 
         return sprintf('%d.%02d', $jamOvertime, $menitOvertime);
+    }
+
+    public function getWorking(Request $request)
+    {
+        $data = $this->repo_location->getAllDataNoLimit();
+        return $this->autoResponse($data);
+    }
+
+    public function getByIdWorking(Request $request, $id)
+    {
+        $data = $this->repo_location->whereData(['location_id' => $id])->first();
+        return $this->autoResponse($data);
     }
 
     public function store(Request $request)
@@ -689,7 +703,7 @@ class AttendanceController extends Controller
 
                 // Terlambat per tanggal (null kalau tidak terlambat)
                 $terlambatJam = $terlambatMap->get($employeeId . '|' . $date);
-                $tot_terlambat = self::formatLembur($terlambatJam);
+                $tot_terlambat = self::formatTerlambat($terlambatJam);
 
                 $row[$date] = [
                     'check_in' => $checkInRecord ? Carbon::parse($checkInRecord->attendance_time)->format('Y-m-d H:i:s') : $ket_izin,
@@ -703,6 +717,18 @@ class AttendanceController extends Controller
         }
 
         return $this->autoResponse($data);
+    }
+
+    private static function formatTerlambat($jamDesimal)
+    {
+        $totalMenit = (int) round(((float) $jamDesimal) * 60);
+        $jam = intdiv($totalMenit, 60);
+        $menit = $totalMenit % 60;
+
+        if ($jam > 0) {
+            return $menit > 0 ? "{$jam} jam {$menit} menit" : "{$jam} jam";
+        }
+        return "{$menit} menit";
     }
 
     function formatLembur($overtimeHour): string

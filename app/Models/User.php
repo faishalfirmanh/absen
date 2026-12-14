@@ -27,7 +27,8 @@ class User extends Authenticatable
         'is_login_device',
         'location',
         'is_active',
-        'shif_id'
+        'shif_id',
+        'is_location_dinamis'
     ];
 
     public $timestamps = false;
