@@ -20,7 +20,7 @@ use Illuminate\Support\Facades\Cache;
 use Illuminate\Http\Request;
 use App\Models\Attendance;
 use App\Models\WorkLocation;
-
+use App\Support\JadwalAbsen;
 use Log;
 use Validator;
 
@@ -108,39 +108,44 @@ class AttendanceController extends Controller
         $now = Carbon::now('Asia/Jakarta');
         $tanggal = Carbon::parse($request->date_now)->toDateString();
 
-        // 1. Shif user: cache 5 menit, hanya kolom shif_id (tanpa load model User)
+        // 1. Shif user (cache 5 menit) + master shif (cache 1 jam)
         $shifId = Cache::remember("user_shif:{$employeeId}", 300, function () use ($employeeId) {
             return $this->repo_user->whereData(['id' => $employeeId])->value('shif_id');
         });
 
-        // Master shif: cache 1 jam
         $shif = $shifId ? ($this->getMasterShif()[$shifId] ?? null) : null;
         if (!$shif) {
             return $this->error('User tidak ditemukan atau belum punya shif', 404);
         }
 
-        // 2. Batas waktu = jam shif + 10 menit
-        $batas = [
-            'check_in' => Carbon::parse($tanggal . ' ' . $shif['start_time'], 'Asia/Jakarta')->addMinutes(10),
-            'check_out' => Carbon::parse($tanggal . ' ' . $shif['end_time'], 'Asia/Jakarta')->addMinutes(10),
-        ];
+        $jadwal = JadwalAbsen::fromShif($shif);
+        if (!$jadwal) {
+            return $this->error('Jam shif belum diisi', 404);
+        }
+        $jendela = JadwalAbsen::jendela($jadwal, $tanggal);
 
-        // 3. Tentukan tipe mana yang benar-benar perlu query DB
+        // 2. Query DB hanya kalau sedang di dalam / dekat (±2 menit) salah satu jendela
+        $dekat = false;
+        foreach ($jendela as $j) {
+            if ($now->between($j[0]->copy()->subMinutes(2), $j[1]->copy()->addMinutes(2))) {
+                $dekat = true;
+                break;
+            }
+        }
+
         $waktuAbsen = ['check_in' => null, 'check_out' => null];
         $perluDb = [];
 
-        foreach ($batas as $type => $deadline) {
+        foreach (array_keys($waktuAbsen) as $type) {
             $cached = Cache::get("absen:{$employeeId}:{$tanggal}:{$type}");
 
             if ($cached) {
                 $waktuAbsen[$type] = $cached;   // sudah absen, tanpa query
-            } elseif ($now->gt($deadline)) {
-                $perluDb[] = $type;             // sudah lewat batas -> wajib cek DB
+            } elseif ($dekat) {
+                $perluDb[] = $type;
             }
-            // belum lewat batas & belum ada cache -> "menunggu", tanpa query
         }
 
-        // 4. Maksimal 1 query untuk semua tipe yang perlu dicek
         if ($perluDb) {
             $rows = $this->repo
                 ->whereData(['employee_id' => $employeeId, 'attendance_date' => $tanggal])
@@ -150,39 +155,45 @@ class AttendanceController extends Controller
             foreach ($rows as $row) {
                 $waktu = (string) $row->attendance_time;
                 $waktuAbsen[$row->attendance_type] = $waktu;
-                // Hanya hasil "sudah absen" yang di-cache (sifatnya final untuk hari itu)
                 Cache::put("absen:{$employeeId}:{$tanggal}:{$row->attendance_type}", $waktu, 86400);
             }
         }
 
-        // 5. Susun response
-        $result = [];
-        $alasan = [];
+        // 3. Status: sudah | belum (di dalam jendela & perlu bunyi) | menunggu
+        $sudahMasuk = !empty($waktuAbsen['check_in']);
+        $sudahPulang = !empty($waktuAbsen['check_out']);
 
-        foreach ($batas as $type => $deadline) {
-            if ($waktuAbsen[$type]) {
-                $status = 'sudah';
-            } elseif ($now->gt($deadline)) {
-                $status = 'belum';
-                $alasan[] = $type;
-            } else {
-                $status = 'menunggu';
-            }
+        $dalamMasuk = $now->between($jendela['check_in'][0], $jendela['check_in'][1]);
+        $dalamPulang = $now->between($jendela['check_out'][0], $jendela['check_out'][1]);
 
-            $result[$type] = [
-                'status' => $status,
-                'batas_waktu' => $deadline->format('Y-m-d H:i:s'),
+        $status = [
+            'check_in' => $sudahMasuk ? 'sudah' : ($dalamMasuk ? 'belum' : 'menunggu'),
+            // check out hanya ditagih kalau sudah check in
+            'check_out' => $sudahPulang ? 'sudah' : (($dalamPulang && $sudahMasuk) ? 'belum' : 'menunggu'),
+        ];
+
+        $alasan = array_keys(array_filter($status, function ($s) {
+            return $s === 'belum';
+        }));
+
+        $respon = [];
+        foreach ($status as $type => $s) {
+            $respon[$type] = [
+                'status' => $s,
                 'waktu_absen' => $waktuAbsen[$type],
+                'jendela_mulai' => $jendela[$type][0]->format('Y-m-d H:i:s'),
+                'jendela_selesai' => $jendela[$type][1]->format('Y-m-d H:i:s'),
             ];
         }
 
         return $this->autoResponse([
             'employee_id' => $employeeId,
             'tanggal' => $tanggal,
-            'perlu_getar' => !empty($alasan),   // Android cukup cek field ini
-            'alasan' => $alasan,           // ['check_in'] / ['check_out'] / keduanya
-            'check_in' => $result['check_in'],
-            'check_out' => $result['check_out'],
+            'perlu_getar' => !empty($alasan),   // true hanya di dalam jendela
+            'alasan' => $alasan,           // ['check_in'] atau ['check_out']
+            'check_in' => $respon['check_in'],
+            'check_out' => $respon['check_out'],
+            'jadwal' => $jadwal,           // supaya app selalu punya jam shif terbaru
         ], 'Pengecekan absensi berhasil');
     }
 

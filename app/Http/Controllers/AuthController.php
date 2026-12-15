@@ -9,6 +9,7 @@ use App\Models\User;
 use Intervention\Image\Facades\Image;
 use Illuminate\Support\Facades\Storage;
 use Validator;
+use App\Support\JadwalAbsen;
 class AuthController extends Controller
 {
     /**
@@ -74,6 +75,7 @@ class AuthController extends Controller
                 'role' => $user->role,
                 'username_machine' => $user->username_machine,
                 'lokasi' => $user->getLocation,
+                'jadwal' => JadwalAbsen::fromShif($user->shif),
                 // 'last_url_image' => $this->getLastImageByUser($request)
             ],
             'token' => $token,

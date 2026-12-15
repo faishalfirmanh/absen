@@ -71,7 +71,7 @@ class User extends Authenticatable
 
     public function shif()
     {
-        return $this->hasOne(ShifKerja::class, 'shif_id', 'id');
+        return $this->hasOne(ShifKerja::class, 'id', 'shif_id');
     }
 
 
