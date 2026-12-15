@@ -20,10 +20,15 @@ class AttendanceMiddleware
             ], 401);
         }
 
-        // ← AUTOMATICALLY add employee_id from logged-in user
-        $request->merge(['employee_id' => $request->user()->id]);
-        $request->merge(['data_user' => $request->user()]);
-        $request->merge(['location_id' => $request->user()->location]);
+        $request->merge([
+            'employee_id' => $user->id,
+            'data_user' => $user,
+        ]);
+        $pakaiPilihan = (bool) $user->is_location_dinamis && $request->filled('location_id');
+
+        if (!$pakaiPilihan) {
+            $request->merge(['location_id' => $user->location]);
+        }
 
         return $next($request);
     }

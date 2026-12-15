@@ -70,10 +70,10 @@ class Attendance extends Model
 
 
 
-protected function serializeDate(\DateTimeInterface $date)
-{
-    return \Illuminate\Support\Carbon::instance($date)->format('Y-m-d H:i:s');
-}
+    protected function serializeDate(\DateTimeInterface $date)
+    {
+        return Carbon::instance($date)->format('Y-m-d H:i:s');
+    }
 
 
     public function overtime()
