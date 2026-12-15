@@ -128,7 +128,7 @@ Route::post('save_wa_scarap', [WaScrapController::class, 'saveWa'])->name('save_
 Route::get('work_location', [AttendanceController::class, 'getLocation'])->name('getLocation');
 
 
-Route::post('saveAbsenAdmin', [AttendanceController::class, 'saveAttendance'])->name('save_absen_admin');
+Route::post('saveAbsenAdmin', [AttendanceController::class, 'saveAttendance'])->name('save_absen_admin');//untu absenkan admin
 Route::prefix('public-access')->middleware(keyPublic::class)->group(function () {
     Route::post('check_already_absen', [AttendanceController::class, 'checkAbasen'])->name('check_status_absen');
     Route::get('get_working_location', [AttendanceController::class, 'getWorking']);

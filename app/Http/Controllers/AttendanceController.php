@@ -245,6 +245,18 @@ class AttendanceController extends Controller
         $today = Carbon::today()->format('Y-m-d');
 
         // =================================================================
+        // 0. Ambil data user (dipakai untuk lokasi & shift)
+        // =================================================================
+        $user = $this->repo_user->find($request->employee_id);
+        if (!$user) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Karyawan tidak ditemukan.',
+            ], 404);
+        }
+        $isLocationDinamis = (bool) $user->is_location_dinamis;
+
+        // =================================================================
         // 1. Validasi Request
         // =================================================================
         $attendanceCount = Attendance::where('employee_id', $request->employee_id)
@@ -269,7 +281,9 @@ class AttendanceController extends Controller
             ],
             'submitted_latitude' => 'required|numeric',
             'submitted_longitude' => 'required|numeric',
-            'location_id' => 'required',
+            'location_id' => $isLocationDinamis
+                ? ['nullable', Rule::exists('work_locations', 'location_id')->where('is_active', 1)]
+                : ['nullable'],
             'device_id' => 'nullable|string|max:100',
             'device_model' => 'nullable|string|max:100',
             'device_brand' => 'nullable|string|max:50',
@@ -287,53 +301,82 @@ class AttendanceController extends Controller
         }
 
         // =================================================================
-        // 2. Cek Jarak Lokasi (GPS)
+        // 2. Tentukan Lokasi & Cek Jarak (GPS)
         // =================================================================
-        $location = WorkLocation::findOrFail($request->location_id);
-        $distance = $this->haversineDistance(
-            $location->latitude,
-            $location->longitude,
-            $request->submitted_latitude,
-            $request->submitted_longitude
-        );
+        $locationId = ($isLocationDinamis && $request->filled('location_id'))
+            ? (int) $request->location_id
+            : (int) $user->location;
 
-        if ($distance > $location->radius_meters) {
+        if ($locationId <= 0) {
             return response()->json([
                 'success' => false,
-                'message' => 'Gagal: jarak lebih dari 25 meter.',
-                'distance_meters' => round($distance, 2),
-            ], 400);
+                'message' => 'Lokasi kerja belum ditentukan.',
+            ], 422);
         }
 
-        $status = $distance <= $location->radius_meters ? 'approved' : 'rejected';
-        $rejection_reason = $status === 'rejected' ? 'Di luar radius kantor' : null;
+        $location = WorkLocation::where('location_id', $locationId)
+            ->where('is_active', 1)
+            ->first();
+
+        if (!$location) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Lokasi kerja tidak ditemukan atau tidak aktif.',
+            ], 422);
+        }
+
+        // Lokasi "bebas": hanya untuk user dinamis, lokasi bertanda lat = 1 dan long = 1
+        $bypassJarak = $isLocationDinamis
+            && (float) $location->latitude === 1.0
+            && (float) $location->longitude === 1.0;
+
+        $distance = null;
+
+        if (!$bypassJarak) {
+            $distance = $this->haversineDistance(
+                $location->latitude,
+                $location->longitude,
+                $request->submitted_latitude,
+                $request->submitted_longitude
+            );
+
+            if ($distance > $location->radius_meters) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Gagal: jarak lebih dari ' . (float) $location->radius_meters . ' meter.',
+                    'distance_meters' => round($distance, 2),
+                ], 400);
+            }
+        }
+
+        $distanceRounded = $distance !== null ? round($distance, 2) : null;
+        $status = 'approved';
+        $rejection_reason = null;
         $time_now = Carbon::now('Asia/Jakarta');
         $selisihJam = null;
         $sel_jam_v1 = null;
 
-        if (config('app.config_limit_absen')) {//JIKA BERNILAI FALSE TIDAK DI JALANKAN
-            if ($request->attendance_type == 'check_out') {
+        $limitAbsenAktif = (bool) config('app.config_limit_absen');
 
-                $checkInUser = Attendance::where('employee_id', $request->employee_id)
-                    ->where('attendance_date', $today)
-                    ->where('attendance_type', 'check_in')->first();
-                $checkinTime = $checkInUser->attendance_time->setTimezone('Asia/Jakarta')
-                    ?? Carbon::parse($checkInUser->getRawOriginal('attendance_time'), 'Asia/Jakarta');
-                // Lebih aman & pasti benar: parse ulang dari raw value
-                $checkinTime = Carbon::parse($checkInUser->getRawOriginal('attendance_time'), 'Asia/Jakarta');
+        if ($limitAbsenAktif && $request->attendance_type == 'check_out') {
+            $checkInUser = Attendance::where('employee_id', $request->employee_id)
+                ->where('attendance_date', $today)
+                ->where('attendance_type', 'check_in')
+                ->first();
 
-                $selisihMenit = $checkinTime->diffInMinutes($time_now);
-                $sel_jam_v1 = round($selisihMenit / 60, 2);
-
-                // if ($sel_jam_v1 <= 8) {
-                //     return response()->json([
-                //         'success' => false,
-                //         'message' => 'Gagal: checkout pulang, kurang dari 8 jam',
-                //         'waktu' => $selisihJam,
-                //     ], 400);
-                // }
-                $selisihJam = self::formatJamMenit($selisihMenit);
+            if (!$checkInUser) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Data check-in hari ini tidak ditemukan.',
+                ], 422);
             }
+
+            $checkinTime = Carbon::parse($checkInUser->getRawOriginal('attendance_time'), 'Asia/Jakarta');
+
+            $selisihMenit = (int) $checkinTime->diffInMinutes($time_now);
+            $sel_jam_v1 = round($selisihMenit / 60, 2);
+
+            $selisihJam = self::formatJamMenit($selisihMenit);
         }
 
         // =================================================================
@@ -342,13 +385,11 @@ class AttendanceController extends Controller
         $terlambat_jam = null;
 
         if ($request->attendance_type === 'check_in') {
-            $user = $this->repo_user->find($request->employee_id);
-            $shif = ($user && !empty($user->shif_id))
+            $shif = !empty($user->shif_id)
                 ? $this->repo_shif->find($user->shif_id)
                 : null;
 
             if ($shif && !empty($shif->start_time)) {
-                // start_time bertipe TIME (mis. 07:30:00) -> gabungkan dengan tanggal hari ini (WIB)
                 $startShif = Carbon::createFromFormat(
                     'Y-m-d H:i:s',
                     $today . ' ' . $shif->start_time,
@@ -356,8 +397,8 @@ class AttendanceController extends Controller
                 );
 
                 if ($time_now->gt($startShif)) {
-                    $menitTerlambat = $startShif->diffInMinutes($time_now);
-                    $terlambat_jam = round($menitTerlambat / 60, 2); // desimal, mis. 0.5 = 30 menit
+                    $menitTerlambat = (int) $startShif->diffInMinutes($time_now);
+                    $terlambat_jam = round($menitTerlambat / 60, 2);
                 }
             }
         }
@@ -370,12 +411,12 @@ class AttendanceController extends Controller
         try {
             $attendance = Attendance::create([
                 'employee_id' => $request->employee_id,
-                'location_id' => $request->location_id,
+                'location_id' => $location->location_id,
                 'attendance_type' => $request->attendance_type,
                 'attendance_date' => $today,
                 'submitted_latitude' => $request->submitted_latitude,
                 'submitted_longitude' => $request->submitted_longitude,
-                'distance_meters' => round($distance, 2),
+                'distance_meters' => $distanceRounded, // null jika lokasi bebas
                 'device_id' => $request->device_id,
                 'device_model' => $request->device_model,
                 'device_brand' => $request->device_brand,
@@ -388,7 +429,6 @@ class AttendanceController extends Controller
                 'ip_address' => $ips[0] ?? null,
             ]);
 
-            // Simpan data terlambat (hanya jika approved & memang terlambat)
             if ($terlambat_jam !== null && $terlambat_jam > 0) {
                 $this->terlambat_repo->CreateOrUpdate([
                     'employee_id' => $request->employee_id,
@@ -398,35 +438,34 @@ class AttendanceController extends Controller
                 ]);
             }
 
-            if (env('CONFIG_LIMIT_ABSEN')) {//JIKA BERNILAI FALSE TIDAK DI JALANKAN
-                if ($request->attendance_type == 'check_out' && $sel_jam_v1 > 9) {
-                    $final_overtima = self::hitungOvertimeTitikMenit($selisihJam);
-                    Overtime::create([
-                        'attendance_id' => $attendance->attendance_id,
-                        'overtime_hour' => round($final_overtima, 2),
-                    ]);
-                }
+            if ($limitAbsenAktif && $request->attendance_type == 'check_out' && $sel_jam_v1 > 9) {
+                $final_overtima = self::hitungOvertimeTitikMenit($selisihJam);
+                Overtime::create([
+                    'attendance_id' => $attendance->attendance_id,
+                    'overtime_hour' => round($final_overtima, 2),
+                ]);
             }
 
             DB::commit();
 
             return response()->json([
                 'success' => true,
-                'message' => $status === 'approved'
-                    ? 'Absensi berhasil dicatat ✅'
-                    : 'Absensi DITOLAK ❌ (di luar area kantor)',
+                'message' => 'Absensi berhasil dicatat ✅',
                 'data' => $attendance,
-                'distance_meters' => round($distance, 2),
+                'distance_meters' => $distanceRounded,
+                'bypass_lokasi' => $bypassJarak,
                 'terlambat_jam' => $terlambat_jam,
+                'location_name' => $location->location_name,
             ], 201);
 
         } catch (\Exception $e) {
             DB::rollBack();
+            Log::error('absen store gagal', ['employee_id' => $request->employee_id, 'error' => $e->getMessage()]);
 
             return response()->json([
                 'success' => false,
                 'message' => 'Terjadi kesalahan sistem, data absensi gagal disimpan.',
-                'error' => env('APP_DEBUG') ? $e->getMessage() : null
+                'error' => config('app.debug') ? $e->getMessage() : null,
             ], 500);
         }
     }
@@ -474,6 +513,45 @@ class AttendanceController extends Controller
         ]);
     }
 
+    private function syncTerlambat(int $employeeId, Carbon $checkInTime, $attendanceId): ?float
+    {
+        $date = $checkInTime->format('Y-m-d');
+
+        $user = $this->repo_user->find($employeeId);
+        $shif = ($user && !empty($user->shif_id))
+            ? $this->repo_shif->find($user->shif_id)
+            : null;
+
+        // Tanpa shift tidak ada acuan jam masuk -> tidak ada data terlambat
+        if (!$shif || empty($shif->start_time)) {
+            return null;
+        }
+
+        // Bandingkan sebagai jam dinding WIB (sama seperti yang disimpan ke kolom attendance_time)
+        $checkIn = Carbon::parse($checkInTime->format('Y-m-d H:i:s'), 'Asia/Jakarta');
+        $startShif = Carbon::parse($date . ' ' . $shif->start_time, 'Asia/Jakarta');
+
+        if ($checkIn->gt($startShif)) {
+            $menitTerlambat = (int) $startShif->diffInMinutes($checkIn);
+            $terlambatJam = round($menitTerlambat / 60, 2); // jam desimal, sama seperti store()
+
+            if ($terlambatJam > 0) {
+                $this->terlambat_repo->model->updateOrCreate(
+                    ['employee_id' => $employeeId, 'date' => $date],
+                    ['terlambat_jam' => $terlambatJam, 'id_absen' => $attendanceId]
+                );
+                return $terlambatJam;
+            }
+        }
+
+        // Tidak terlambat: bersihkan data lama bila jam check-in dikoreksi
+        $this->terlambat_repo->model
+            ->where('employee_id', $employeeId)
+            ->where('date', $date)
+            ->delete();
+
+        return null;
+    }
     private function storeCheckIn(Request $request)
     {
         $time = $this->resolveTime($request->attendance_time);
@@ -483,6 +561,7 @@ class AttendanceController extends Controller
         );
 
         $this->forceAttendanceTime($saved, $time);
+        $this->syncTerlambat((int) $request->employee_id, $time, $saved->attendance_id);
         return $saved;
     }
 
@@ -535,7 +614,7 @@ class AttendanceController extends Controller
 
         $this->forceAttendanceTime($saved, $time);
 
-        if (env('CONFIG_LIMIT_ABSEN') && $diffHours > 8) {
+        if (env('CONFIG_LIMIT_ABSEN') && $diffHours > 9) {//lebih dari 9 jam 
             $this->createOvertime($saved->attendance_id, $diffMinutes);
         }
 
@@ -563,6 +642,8 @@ class AttendanceController extends Controller
 
         $this->forceAttendanceTime($savedIn, $timeIn);
         $this->forceAttendanceTime($savedOut, $timeOut);
+
+        $this->syncTerlambat((int) $request->employee_id, $timeIn, $savedIn->attendance_id);
 
         $diffMinutes = $timeIn->diffInMinutes($timeOut);
         $diffHours = round($diffMinutes / 60, 2);
