@@ -220,7 +220,7 @@ class AttendanceController extends Controller
     }
 
 
-    function hitungOvertimeTitikMenit(string $jamKerja, int $jamStandar = 8): string
+    function hitungOvertimeTitikMenit(string $jamKerja, int $jamStandar = 9): string
     {
         [$jam, $menit] = explode(':', $jamKerja);
         $totalMenitKerja = ((int) $jam * 60) + (int) $menit;
